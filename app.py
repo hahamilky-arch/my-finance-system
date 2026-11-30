@@ -419,6 +419,56 @@ def _breadth_cached(market, date_str):
     return get_market_breadth(market, date_str, 10)
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def _vwma100_map(tickers, date_str, market, cross_days=5):
+    """종목별 거래량가중 100일 이동평균(VWMA100) 대비 위치. 반환: ticker, vw_gap(%), vw_above, vw_cross(최근 cross_days일 내 아래→위 돌파 후 현재 위)."""
+    tickers = list(tickers)
+    cols = ["ticker", "vw_gap", "vw_above", "vw_cross"]
+    if not tickers:
+        return pd.DataFrame(columns=cols)
+    start = (pd.to_datetime(date_str) - pd.Timedelta(days=210)).strftime("%Y-%m-%d")
+    rows = []
+    for i in range(0, len(tickers), 50):
+        chunk = tickers[i:i + 50]
+        off = 0
+        while True:
+            res = (
+                supabase.table("daily_analysis").select("ticker, price_date, close_price, volume")
+                .eq("market", market).in_("ticker", chunk)
+                .gte("price_date", start).lte("price_date", date_str)
+                .order("ticker").order("price_date").range(off, off + 999).execute()
+            )
+            data = res.data or []
+            rows.extend(data)
+            if len(data) < 1000:
+                break
+            off += 1000
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    df = pd.DataFrame(rows)
+    df["ticker"] = df["ticker"].astype(str).str.strip().str.upper()
+    df["close_price"] = pd.to_numeric(df["close_price"], errors="coerce")
+    df["volume"] = pd.to_numeric(df["volume"], errors="coerce").fillna(0)
+    df = df[df["close_price"] > 0]
+    out = []
+    for tk, g in df.groupby("ticker"):
+        g = g.sort_values("price_date")
+        c, v = g["close_price"].reset_index(drop=True), g["volume"].reset_index(drop=True)
+        vs = v.rolling(100).sum()
+        vw = ((c * v).rolling(100).sum() / vs).where(vs > 0)
+        if vw.notna().sum() == 0 or pd.isna(vw.iloc[-1]):
+            continue
+        above = c > vw
+        cross = above & (~above.shift(1, fill_value=False)) & vw.shift(1).notna()
+        out.append({
+            "ticker": tk,
+            "vw_gap": float((c.iloc[-1] / vw.iloc[-1] - 1) * 100),
+            "vw_above": bool(above.iloc[-1]),
+            "vw_cross": bool(above.iloc[-1] and cross.tail(cross_days).any()),
+        })
+    return pd.DataFrame(out, columns=cols)
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def _kosdaq_index_cached(date_str):
     """코스닥 지수(^KQ11)를 yfinance에서 받아 MA20/50/200 계산 (DB에는 저장되지 않는 지수라 화면 전용)."""
@@ -504,6 +554,14 @@ df_display = get_data(
     adv_opts=adv_opts,
 )
 
+# 해당일 종목별 집계(daily_analysis)가 없으면 종목 관련 항목만 '없음'으로 표시하고, 지수·수급·매매동향은 그대로 노출한다.
+no_stock_data = df_display is None
+if no_stock_data:
+    df_display = pd.DataFrame(columns=[
+        "ticker", "종목명", "순위", "추천순위", "변동", "매매상태", "MOT", "RS(90)", "RS(10)", "이격도",
+        "종가", "상승률", "MA20", "atr", "sector", "제외사유", "상승금액",
+    ])
+
 if df_display is not None:
     if "매수추천순위" in df_display.columns:
         df_display = df_display.rename(columns={"매수추천순위": "추천순위"})
@@ -527,6 +585,9 @@ if df_display is not None:
 
     current_holdings_count = len(holdings_db) if not holdings_db.empty else 0
     needed_slots = max(0, top_n_cfg - current_holdings_count)
+
+    if no_stock_data:
+        st.info(f"{target_date_str} 종목별 집계 데이터가 없습니다. 추천·매도·시그널 등 종목별 항목은 '없음'으로 표시되며, 지수·수급·매매동향은 그대로 표시됩니다.")
 
     tab1, tab2, tab3, tab4, tab5 = st.tabs([
         "오늘",
@@ -622,11 +683,11 @@ if df_display is not None:
 </div>
 <div class="stat-box">
 <div class="stat-box-label">추천 종목</div>
-<div class="stat-box-value" style="color: {buy_val_color};">{buy_cnt_display}개</div>
+<div class="stat-box-value" style="color: {'#868e96' if no_stock_data else buy_val_color};">{'없음' if no_stock_data else f'{buy_cnt_display}개'}</div>
 </div>
 <div class="stat-box">
 <div class="stat-box-label">매도 필요</div>
-<div class="stat-box-value" style="color: {'#1f77b4' if sell_cnt > 0 else '#2ca02c'};">{sell_cnt}개 <span style="font-size:0.7rem; font-weight:normal;">{'청산' if sell_cnt > 0 else '정상'}</span></div>
+<div class="stat-box-value" style="color: {'#868e96' if no_stock_data else ('#1f77b4' if sell_cnt > 0 else '#2ca02c')};">{'없음' if no_stock_data else f'{sell_cnt}개 <span style="font-size:0.7rem; font-weight:normal;">' + ('청산' if sell_cnt > 0 else '정상') + '</span>'}</div>
 </div>
 </div>
 </div>"""
@@ -708,7 +769,7 @@ if df_display is not None:
                         "지수현황": idx_txt,
                         "시장폭": breadth_txt,
                         "잔여슬롯": f"{current_holdings_count}/{top_n_cfg}",
-                        "추천종목수": f"{buy_cnt_display}개",
+                        "추천종목수": "없음(종목별 집계 없음)" if no_stock_data else f"{buy_cnt_display}개",
                         "모멘텀상위": top_mom_txt,
                         "추천종목명": rec_names,
                     }
@@ -1117,6 +1178,10 @@ if df_display is not None:
 
     # TAB 2: 시그널
     with tab2:
+      if no_stock_data:
+        st.markdown("<div class='section-title'><strong>알파 시그널 스크리닝</strong><span>모멘텀 순위 상위 200위</span></div>", unsafe_allow_html=True)
+        st.info("해당일 종목별 집계 데이터: 없음")
+      else:
         df_target = df_display.head(200).copy()
         if "atr" not in df_target.columns:
             df_target["atr"] = 0.0
@@ -1142,7 +1207,15 @@ if df_display is not None:
             key="sig_filter",
             label_visibility="collapsed",
         ) or "전체보기"
-        st.caption("행을 누르면 아래 '개별 종목 통합 분석 센터'에 해당 종목 차트가 열립니다.")
+        vw_opt = st.segmented_control(
+            "거래량가중 100선",
+            ["거가중 전체", "100선 위", "5일 내 돌파"],
+            default="거가중 전체",
+            key="sig_vw",
+            label_visibility="collapsed",
+        ) or "거가중 전체"
+        st.caption("행을 누르면 아래 '개별 종목 통합 분석 센터'에 해당 종목 차트가 열립니다. "
+                   "거가중 필터: 100선 위 = 종가가 거래량가중 100일선 위, 5일 내 돌파 = 최근 5거래일 안에 아래→위로 넘어서 현재 위에 있는 종목 (표의 상위 200종목 기준).")
 
         col_order = [
             "순위",
@@ -1171,6 +1244,24 @@ if df_display is not None:
             "sector": "섹터",
         })
 
+        if vw_opt != "거가중 전체":
+            with st.spinner("거래량가중 100선 계산 중..."):
+                _vw_tk = tuple(df_display.head(200)["ticker"].astype(str).str.strip().str.upper())
+                try:
+                    _vwm = _vwma100_map(_vw_tk, target_date_str, market_type)
+                except Exception as _e:
+                    st.warning(f"거래량가중 100선 계산 실패: {_e}")
+                    _vwm = pd.DataFrame(columns=["ticker", "vw_gap", "vw_above", "vw_cross"])
+            _tku = df_target["ticker"].astype(str).str.strip().str.upper()
+            df_target["VW이격(%)"] = _tku.map(dict(zip(_vwm["ticker"], _vwm["vw_gap"])))
+            _col_flag = "vw_above" if vw_opt == "100선 위" else "vw_cross"
+            _ok = set(_vwm.loc[_vwm[_col_flag], "ticker"]) if not _vwm.empty else set()
+            df_target = df_target[_tku.isin(_ok)]
+            _cols = list(df_target.columns)
+            _cols.remove("VW이격(%)")
+            _cols.insert(_cols.index("이격(%)") + 1, "VW이격(%)")
+            df_target = df_target[_cols]
+
         if filter_opt == "추천 종목만":
             df_target = df_target[df_target["상태"] == "추천"]
         elif filter_opt == "매도 종목만":
@@ -1184,6 +1275,7 @@ if df_display is not None:
             with st.expander("시그널 종목 표", expanded=True):
                 fmt_dict = {
                     "이격(%)": lambda x: f"{x:+.2f}%" if x != 0 else "-",
+                    "VW이격(%)": lambda x: f"{x:+.2f}%" if pd.notna(x) else "",
                     "MOT": "{:.2f}",
                     "RS(90)": "{:.2f}",
                     "RS(10)": "{:.2f}",
@@ -1329,6 +1421,8 @@ if df_display is not None:
                         holdings_merged = holdings_db
                         holdings_merged["name"] = holdings_merged["ticker"]
 
+                    if no_stock_data:
+                        st.caption("해당일 종목별 집계가 없어 현재가를 평단가로 가정한 값입니다. 손익·스톱 상태는 참고하지 마세요.")
                     holdings_list, total_risk_pct, risk_violations = calculate_holdings_risk(
                         holdings_merged, df_display, market_type, account_total_input, current_engine_key, sl_cfg, target_date_str,
                         trail_off=bool(adv_opts.get("trail_off")),
@@ -1365,9 +1459,13 @@ if df_display is not None:
                         use_container_width=True,
                     )
 
-            df_rebal = df_display[df_display["매매상태"].isin(["매도", "추천"])]
-            display_trade_list(df_rebal[df_rebal["매매상태"] == "매도"], "시스템 매도 필요 종목", "매도", "sys_s", target_date_str, is_latest_date, market_type, holdings_db, top_n_cfg, account_total_input, current_engine_key)
-            display_trade_list(df_rebal[df_rebal["매매상태"] == "추천"], "시스템 매수 추천 종목", "매수", "sys_b", target_date_str, is_latest_date, market_type, holdings_db, top_n_cfg, account_total_input, current_engine_key)
+            if no_stock_data:
+                with st.expander("시스템 매도 필요 · 매수 추천 종목", expanded=True):
+                    st.markdown("<div class='empty-note'>해당일 종목별 집계 데이터가 없어 매도·매수 추천: 없음</div>", unsafe_allow_html=True)
+            else:
+                df_rebal = df_display[df_display["매매상태"].isin(["매도", "추천"])]
+                display_trade_list(df_rebal[df_rebal["매매상태"] == "매도"], "시스템 매도 필요 종목", "매도", "sys_s", target_date_str, is_latest_date, market_type, holdings_db, top_n_cfg, account_total_input, current_engine_key)
+                display_trade_list(df_rebal[df_rebal["매매상태"] == "추천"], "시스템 매수 추천 종목", "매수", "sys_b", target_date_str, is_latest_date, market_type, holdings_db, top_n_cfg, account_total_input, current_engine_key)
 
             st.write("")
             with st.expander("보유 종목 수동 매수/매도 입력 센터", expanded=False):
