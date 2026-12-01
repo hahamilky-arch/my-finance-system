@@ -1,0 +1,102 @@
+name: VWMA100 Strategy Backtest
+
+on:
+  schedule:
+    # 매주 토요일 한국 시간 09:00 (UTC 00:00) 자동 백테스트 실행
+    - cron: '0 0 * * 6'
+  workflow_dispatch:
+    inputs:
+      market:
+        description: '대상 시장 (KR / US)'
+        required: true
+        default: 'KR'
+        type: choice
+        options:
+          - KR
+          - US
+      start_date:
+        description: '백테스트 시작일 (YYYY-MM-DD)'
+        required: true
+        default: '2026-01-01'
+        type: string
+      end_date:
+        description: '백테스트 종료일 (YYYY-MM-DD)'
+        required: true
+        default: '2026-12-31'
+        type: string
+      vwma_mode:
+        description: '거가중100선 백테스트 모드 (fill_compare: 전체 비교표)'
+        required: true
+        default: 'fill_compare'
+        type: choice
+        options:
+          - fill_compare
+          - above
+          - pullback
+          - breakout
+      next_day:
+        description: '다음 거래일 종가 체결 적용 (단일 모드 선택 시)'
+        type: boolean
+        default: true
+      save_db:
+        description: 'backtest_trades 테이블에 저장 (기존 데이터 삭제 후 덮어쓰기)'
+        type: boolean
+        default: false
+
+jobs:
+  vwma100-backtest:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        market: ${{ github.event_name == 'schedule' && fromJson('["KR", "US"]') || fromJson(format('["{0}"]', inputs.market)) }}
+
+    steps:
+      - name: 📥 코드 체크아웃
+        uses: actions/checkout@v4
+
+      - name: 🐍 Python 환경 설정
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: 📦 의존성 패키지 설치
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy supabase tabulate
+
+      - name: 🚀 거가중100선 백테스트 실행 (${{ matrix.market }})
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          START_DATE="${{ inputs.start_date || '2026-01-01' }}"
+          END_DATE="${{ inputs.end_date || '2026-12-31' }}"
+          MODE="${{ inputs.vwma_mode || 'fill_compare' }}"
+
+          ARGS="--market ${{ matrix.market }} --start $START_DATE --end $END_DATE"
+
+          if [ "$MODE" = "fill_compare" ]; then
+            ARGS="$ARGS --fill_compare"
+          else
+            ARGS="$ARGS --vwma_mode $MODE"
+            if [ "${{ inputs.next_day }}" = "true" ]; then
+              ARGS="$ARGS --next_day"
+            fi
+          fi
+
+          if [ "${{ inputs.save_db }}" = "true" ]; then
+            ARGS="$ARGS --save_db"
+          fi
+
+          echo "Executing: python backtest.py $ARGS"
+          python backtest.py $ARGS
+
+      - name: 📎 결과 파일 업로드
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vwma100-backtest-${{ matrix.market }}
+
+          path: backtest_out/
